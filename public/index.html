@@ -1,0 +1,101 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cardhouse</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<style>
+:root{--bg:#f3f6f8;--fg:#182433;--panel:#fff;--line:#c9d3dd;--accent:#2746b0;--hl:#8ee8d0;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#121a26;--fg:#e4ebf3;--panel:#1b2636;--line:#34445b;--accent:#9db2ff;--hl:#1d6b59;color-scheme:dark}}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 "Segoe UI",system-ui,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:8px;padding:12px;border-bottom:3px solid var(--accent);align-items:center}
+h1{font:700 22px Georgia,serif;margin:0 12px 0 0}input,select,button{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:5px 9px}
+button{cursor:pointer}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;padding:12px}
+section{background:var(--panel);border:1px solid var(--line);padding:12px;height:78vh;overflow:auto}h2{font-size:16px;margin:0 0 8px}
+.row{display:block;width:100%;text-align:left;margin:3px 0}.body{font-size:13px}mark{background:var(--hl);color:inherit}textarea{box-sizing:border-box;width:100%;font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line)}details{padding:6px 12px}#flow{display:grid;grid-template-columns:repeat(8,minmax(130px,1fr));gap:4px;overflow:auto}article{border-top:1px solid var(--line);padding:8px 0}small{display:block;opacity:.75}
+</style>
+<header><h1>Cardhouse</h1><select id="cl" aria-label="Caselist"></select><input id="q" placeholder="Search teams and files"><button id="go">Search</button>
+<button data-t="480">8:00</button><button data-t="180">3:00</button><button data-t="300">5:00</button><button id="clock">0:00</button></header>
+<dialog id="login"><form><p>Sign in with your Tabroom account.</p><p style="max-width:34em">Cardhouse is a free, independent tool, not affiliated with openCaselist, Tabroom or the NSDA. Your password passes through this site’s server to openCaselist and is not saved by this code. Saved cards and flows stay in this browser, so clear them on shared computers.</p><input id="user" type="email" placeholder="Email" autocomplete="username"> <input id="pw" type="password" placeholder="Password" autocomplete="current-password"> <button id="signin">Sign in</button><p id="err"></p></form></dialog>
+<main><section><h2>Browse</h2><div id="nav"></div></section>
+<section><h2>Cards</h2><input id="f" placeholder="Filter or search"> <button id="lib">Search library</button><div id="cards"></div></section>
+<section><h2>My block file</h2><p id="stat"></p><button id="exp">Export for Word</button> <button id="clr">Clear</button><div id="mine"></div></section></main>
+<details><summary>Cut a card</summary><input id="tag" placeholder="Tag"> <input id="cite" placeholder="Author, date, title, URL" size="40">
+<textarea id="art" rows="10" placeholder="Paste the article passage, select words, press Highlight"></textarea>
+<button id="ai">Suggest highlights with Gemini</button> <button id="hi">Highlight selection</button> <button id="cut">Add to block file</button></details>
+<details><summary>Flow</summary><select id="sheet" aria-label="Flow sheet"></select> <button id="new">New sheet</button><div id="flow"></div></details>
+<script>
+const $=s=>document.querySelector(s),E=(t,x,c)=>{const e=document.createElement(t);if(x)e.textContent=x;if(c)e.className=c;return e},enc=encodeURIComponent;
+let found=[],mine=[];try{mine=JSON.parse(localStorage.cardhouse||"[]")}catch{}
+async function oc(p,opt){const r=await fetch("/api/oc?p="+enc(p),opt);if(r.status==401)$("#login").showModal();
+ if(!r.ok)throw Error((await r.json().catch(()=>({}))).message||`Request failed (${r.status}). Large files can exceed the host's size limit.`);return r}
+const idb=new Promise((ok,no)=>{const o=indexedDB.open("cardhouse",1);o.onupgradeneeded=()=>o.result.createObjectStore("files");o.onsuccess=()=>ok(o.result);o.onerror=()=>no(o.error)});
+const tx=async(mode,f)=>{const d=await idb;return new Promise((ok,no)=>{const t=d.transaction("files",mode),r=f(t.objectStore("files"));t.oncomplete=()=>ok(r.result);t.onerror=()=>no(t.error)})};
+async function parse(buf){const z=await JSZip.loadAsync(buf),x=new DOMParser().parseFromString(await z.file("word/document.xml").async("string"),"application/xml");
+ const W="http://schemas.openxmlformats.org/wordprocessingml/2006/main",all=(e,n)=>[...e.getElementsByTagNameNS(W,n)],at=(e,n)=>e?e.getAttributeNS(W,n):"";
+ const out=[];let heads=[],cur;
+ for(const p of all(x,"p")){const style=at(all(p,"pStyle")[0],"val")||"";
+  const runs=all(p,"r").map(r=>{const f=at(all(r,"shd")[0],"fill");return[[...r.children].map(c=>c.localName=="t"?c.textContent:c.localName=="tab"||c.localName=="br"?" ":"").join(""),!!all(r,"highlight")[0]||!!f&&f!="auto"&&f!="FFFFFF"]});
+  const text=runs.map(r=>r[0]).join("").trim(),m=style.match(/^Heading([1-4])$/);
+  if(m){const n=+m[1];if(n<4){heads.length=n-1;heads[n-1]=text;cur=null}else if(text)out.push(cur={tag:text,block:heads.filter(Boolean).join(" / "),body:[]})}
+  else if(cur&&text)cur.body.push(runs)}
+ return out}
+async function get(u){const q=new URL(u,location.origin).searchParams;
+ if(u.startsWith("/lib")){const w=q.get("q").toLowerCase().split(/\s+/),f=await tx("readonly",s=>s.getAll());
+  return f.flat().filter(c=>{const t=JSON.stringify(c).toLowerCase();return w.every(x=>t.includes(x))}).slice(0,100)}
+ if(u.startsWith("/cards")){const p=q.get("path"),c=await parse(await(await oc("/download?path="+enc(p))).arrayBuffer());c.forEach(x=>x.src=p.split("/").pop());await tx("readwrite",s=>s.put(c,p));return c}
+ return(await oc(u.slice(4))).json()}
+const run=f=>f().catch(e=>alert(e.message));
+const btn=(x,f)=>{const b=E("button",x,"row");b.onclick=()=>run(f);return b};
+const show=(...n)=>$("#nav").replaceChildren(...n);
+const base=()=>"/api/caselists/"+enc($("#cl").value)+"/schools";
+async function schools(){const s=await get(base());show(...s.map(x=>btn(x.display_name||x.name,()=>teams(x.name))))}
+async function teams(s){const t=await get(base()+"/"+enc(s)+"/teams");show(btn("Back to schools",schools),...t.map(x=>btn(x.display_name||x.name,()=>rounds(s,x.name))))}
+async function rounds(s,t){const r=await get(base()+"/"+enc(s)+"/teams/"+enc(t)+"/rounds");
+ const n=r.filter(x=>x.side=="A").length;
+ show(btn("Back to teams",()=>teams(s)),E("p",`${t}: ${n} aff and ${r.length-n} neg rounds disclosed`),E("p",scout(r)),btn("Add all their files to my library",async()=>{const f=[...new Set(r.map(x=>x.opensource).filter(Boolean))];let bad=0;
+   for(const[i,p]of f.entries()){$("#cards").textContent=`Reading file ${i+1} of ${f.length}…`;try{await get("/cards?path="+enc(p))}catch{bad++}}
+   $("#cards").textContent=`Added ${f.length-bad} files${bad?`, ${bad} failed`:""}. Use Search library.`}),...r.flatMap(x=>{
+  const d=E("article");d.append(E("b",`${x.tournament} ${x.round}, ${x.side=="A"?"Aff":"Neg"}`),E("small",`vs ${x.opponent||"?"}, judge ${x.judge||"?"}`),E("div",(x.report||"").replace(/<[^>]*>/g,""),"body"));
+  if(x.opensource)d.append(btn("Open cards",()=>open_(x.opensource)));return d}))}
+async function open_(p){$("#cards").textContent="Loading…";found=await get("/cards?path="+enc(p));found.forEach(c=>c.src=p.split("/").pop());list()}
+function card(c,label,act){const a=E("article");a.append(E("b",c.tag),E("small",[c.block,c.src].filter(Boolean).join(" | ")),btn(label,async()=>act()));
+ const d=E("details"),b=E("div","","body");d.append(E("summary","Read card"),b);
+ c.body.forEach(p=>{const q=E("p");p.forEach(([t,h])=>q.append(h?E("mark",t):t));b.append(q)});a.append(d);return a}
+function list(){const q=$("#f").value.toLowerCase();const m=found.filter(c=>JSON.stringify(c).toLowerCase().includes(q));
+ $("#cards").replaceChildren(...(m.length?m.map(c=>card(c,"Add to block file",()=>{mine.push(c);save()})):[E("p","No cards here. Files need Verbatim heading styles.")]))}
+function save(){try{localStorage.cardhouse=JSON.stringify(mine)}catch{alert("Storage is full. Export, then clear.")}
+ const w=mine.flatMap(c=>[c.tag,...c.body.flatMap(p=>p.filter(r=>r[1]).map(r=>r[0]))]).join(" ").split(/\s+/).filter(Boolean).length;
+ $("#stat").textContent=`${mine.length} cards. About ${(w/250).toFixed(1)} min to read tags and highlights at 250 wpm.`;
+ $("#mine").replaceChildren(...mine.map((c,i)=>card(c,"Remove",()=>{mine.splice(i,1);save()})))}
+$("#go").onclick=()=>run(async()=>{const r=await get("/api/search?q="+enc($("#q").value)+"&shard="+enc($("#cl").value));
+ show(btn("Back to schools",schools),...r.map(x=>btn(`${x.type}: ${x.school_display_name||x.school||""} ${x.team_display_name||x.title||""}`,()=>x.download_path?open_(x.download_path):rounds(x.school,x.team))))});
+$("#q").onkeydown=e=>{if(e.key=="Enter")$("#go").click()};$("#f").oninput=list;
+$("#clr").onclick=()=>{if(confirm("Remove every saved card?")){mine=[];save()}};
+$("#exp").onclick=()=>{const x=s=>s.replace(/&/g,"&amp;").replace(/</g,"&lt;");
+ const h=mine.map(c=>`<h4>${x(c.tag)}</h4>`+c.body.map(p=>"<p>"+p.map(([t,m])=>m?`<span style="background:#0ff;mso-highlight:aqua">${x(t)}</span>`:x(t)).join("")+"</p>").join("")).join("");
+ const a=E("a");a.href=URL.createObjectURL(new Blob(['<meta charset="utf-8">'+h],{type:"application/msword"}));a.download="blockfile.doc";a.click()};
+let left=0,tick;const paint=()=>$("#clock").textContent=Math.floor(left/60)+":"+String(left%60).padStart(2,"0");
+document.querySelectorAll("[data-t]").forEach(b=>b.onclick=()=>{clearInterval(tick);tick=0;left=+b.dataset.t;paint()});
+$("#clock").onclick=()=>{if(tick){clearInterval(tick);tick=0}else tick=setInterval(()=>{if(left>0)left--;paint()},1000)};
+function scout(r){const k={Kritik:/\bK\b|kritik/i,Disad:/\bDA\b|disad/i,Counterplan:/\bCP\b|counterplan/i,Topicality:/\bT\b|topicality/i,Theory:/theory|condo/i};
+ const neg=r.filter(x=>x.side!="A");return `In ${neg.length} neg reports, mentions of: `+Object.entries(k).map(([n,re])=>`${n} ${neg.filter(x=>re.test(x.report||"")).length}`).join(", ")}
+$("#lib").onclick=()=>run(async()=>{found=await get("/lib?q="+enc($("#f").value));$("#f").value="";list()});
+$("#hi").onclick=()=>{const a=$("#art"),{selectionStart:i,selectionEnd:j,value:v}=a;if(j>i)a.value=v.slice(0,i)+"[["+v.slice(i,j)+"]]"+v.slice(j)};
+$("#cut").onclick=()=>{const t=$("#tag").value.trim(),v=$("#art").value.trim();if(!t||!v)return alert("Add a tag and the passage first.");
+ const body=[[[$("#cite").value,false]],...v.split(/\n+/).map(p=>p.split(/(\[\[.*?\]\])/).filter(Boolean).map(x=>x.startsWith("[[")&&x.endsWith("]]")?[x.slice(2,-2),true]:[x,false]))];
+ mine.push({tag:t,block:"My cuts",body});save();$("#tag").value=$("#art").value=""};
+const SP=["1AC","1NC","2AC","2NC","1NR","1AR","2NR","2AR"];let fl={"Case":[]};try{fl=JSON.parse(localStorage.cardflow)||fl}catch{}
+const keepFlow=()=>{try{localStorage.cardflow=JSON.stringify(fl)}catch{}};
+function sheets(n){$("#sheet").replaceChildren(...Object.keys(fl).map(k=>new Option(k,k)));$("#sheet").value=n;
+ $("#flow").replaceChildren(...SP.map((s,i)=>{const d=E("label",s),t=E("textarea");t.rows=18;t.value=fl[n][i]||"";t.oninput=()=>{fl[n][i]=t.value;keepFlow()};d.append(t);return d}))}
+$("#sheet").onchange=e=>sheets(e.target.value);$("#new").onclick=()=>{const n=prompt("Name this sheet, such as Politics DA");if(n){fl[n]=fl[n]||[];keepFlow();sheets(n)}};sheets(Object.keys(fl)[0]);
+$("#signin").onclick=async e=>{e.preventDefault();const r=await fetch("/api/oc?p=/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:$("#user").value,password:$("#pw").value})});
+ $("#pw").value="";if(r.ok)location.reload();else $("#err").textContent="Sign-in failed. Check your Tabroom email and password."};
+$("#ai").onclick=()=>run(async()=>{const a=$("#art"),text=a.value.replace(/\[\[|\]\]/g,"");$("#ai").disabled=true;
+ try{const r=await fetch("/api/ai",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text,claim:$("#tag").value})}),j=await r.json();
+  if(r.status==403)$("#login").showModal();
+  if(!r.ok)throw Error(j.message);
+  const on=new Array(text.length).fill(false);j.highlights.forEach(h=>{const i=text.indexOf(h);on.fill(true,i,i+h.length)});
+  let out="",open=false;for(let i=0;i<text.length;i++){const m=on[i]&&text[i]!="\n";if(m!=open){out+=m?"[[":"]]";open=m}out+=text[i]}
+  a.value=out+(open?"]]":"");$("#tag").value=j.tag;
+  if(j.warning||j.dropped)alert([j.warning,j.dropped?j.dropped+" suggested phrases did not match the text and were skipped.":""].filter(Boolean).join("\n"))}
+ finally{$("#ai").disabled=false}});
+save();run(async()=>{const c=await get("/api/caselists");const hs=c.filter(x=>/^hspolicy/.test(x.name));(hs.length?hs:c).sort((a,b)=>b.name.localeCompare(a.name)).forEach(x=>$("#cl").add(new Option(x.display_name||x.name,x.name)));$("#cl").onchange=()=>run(schools);await schools()});
+</script>
